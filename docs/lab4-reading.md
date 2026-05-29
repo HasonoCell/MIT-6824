@@ -1,6 +1,6 @@
 # Lab4 阅读学习笔记
 
-我的总结是，lab3 到 lab4，痛点是数据量一大单机存储不下，所以想到分片存储，将所有数据分为一个个的 shard。一个 shard cluster 有两部分，一是一个所谓的 shard controller cluster，用来充当全局配置中心，区分哪个分片目前归哪个 shard kv cluster 管，从生产级别的要求来举例就比如 zookeeper；另一个也就是 shard kv cluster，即真正用来存储不同分片数据的节点组成的集群。一个 shrad kv cluster 可以存储多个 shard，这点必须要知道，这也是为什么客户端会有 `key -> shardID -> Config.Shards[shardID] -> gid` 这条链路，有了 gid 就可以定位到 group，给服务端发送 command 请求了\*\*
+我的总结是，lab3 到 lab4，痛点是数据量一大单机存储不下，所以想到分片存储，将所有数据分为一个个的 shard。一个 shard cluster 有两部分，一是一个所谓的 shard controller cluster，用来充当全局配置中心，区分哪个分片目前归哪个 shard kv cluster 管，从生产级别的要求来举例就比如 zookeeper；另一个也就是 shard kv cluster，即真正用来存储不同分片数据的节点组成的集群。一个 shrad kv cluster 可以存储多个 shard，这点必须要知道，这也是为什么客户端会有 `key -> shardID -> Config.Shards[shardID] -> gid` 这条链路，有了 gid 就可以定位到 group，给服务端发送 command 请求了
 
 此外，一个分片扩展集群不仅仅需要处理用户的请求，还需要不停协调系统内部的状态，即某个 shard 的归属变了以后，系统怎么把这个变化安全地兑现出来。比如一个 shard，它原来归 group A，后来配置变了，要归 group B，那从 A 到 B 的过程中，系统做了什么？其实总结下来就是：
 

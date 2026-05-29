@@ -25,29 +25,38 @@ func NewMemoryConfigStateMachine() *MemoryConfigStateMachine {
 	return cf
 }
 
+// 新加入 groups(gid -> servers[])
 func (cf *MemoryConfigStateMachine) Join(groups map[int][]string) Err {
 	lastConfig := cf.Configs[len(cf.Configs)-1]
 	newConfig := Config{len(cf.Configs), lastConfig.Shards, deepCopy(lastConfig.Groups)}
 	for gid, servers := range groups {
+		// 加入新 config 的 groups
 		if _, ok := newConfig.Groups[gid]; !ok {
 			newServers := make([]string, len(servers))
 			copy(newServers, servers)
 			newConfig.Groups[gid] = newServers
 		}
 	}
-	s2g := Group2Shards(newConfig)
+
+	// 获取 gid 到 shardIDs 的映射
+	g2s := Group2Shards(newConfig)
+	// rebalance 循环
+	// 每次找 shard 最多的 group 和 shard 最少的 group
+	// 从最多的那里拿一个 shard 给最少的，一直做到尽量均匀为止
 	for {
-		source, target := GetGIDWithMaximumShards(s2g), GetGIDWithMinimumShards(s2g)
-		if source != 0 && len(s2g[source])-len(s2g[target]) <= 1 {
+		source, target := GetGIDWithMaximumShards(g2s), GetGIDWithMinimumShards(g2s)
+		if source != 0 && len(g2s[source])-len(g2s[target]) <= 1 {
 			break
 		}
-		s2g[target] = append(s2g[target], s2g[source][0])
-		s2g[source] = s2g[source][1:]
+		g2s[target] = append(g2s[target], g2s[source][0])
+		g2s[source] = g2s[source][1:]
 	}
+
+	// 再转回 shard -> gid
 	var newShards [NShards]int
-	for gid, shards := range s2g {
-		for _, shard := range shards {
-			newShards[shard] = gid
+	for gid, shardIDs := range g2s {
+		for _, shardID := range shardIDs {
+			newShards[shardID] = gid
 		}
 	}
 	newConfig.Shards = newShards
@@ -93,6 +102,7 @@ func (cf *MemoryConfigStateMachine) Move(shard, gid int) Err {
 	return OK
 }
 
+// 查最新一次 config
 func (cf *MemoryConfigStateMachine) Query(num int) (Config, Err) {
 	if num < 0 || num >= len(cf.Configs) {
 		return cf.Configs[len(cf.Configs)-1], OK
@@ -100,59 +110,62 @@ func (cf *MemoryConfigStateMachine) Query(num int) (Config, Err) {
 	return cf.Configs[num], OK
 }
 
+// 返回每个 gid 代表的 group 存储的 shards
 func Group2Shards(config Config) map[int][]int {
-	s2g := make(map[int][]int)
+	g2s := make(map[int][]int)
 	for gid := range config.Groups {
-		s2g[gid] = make([]int, 0)
+		g2s[gid] = make([]int, 0)
 	}
-	for shard, gid := range config.Shards {
-		s2g[gid] = append(s2g[gid], shard)
+	for shardID, gid := range config.Shards {
+		g2s[gid] = append(g2s[gid], shardID)
 	}
-	return s2g
+	return g2s
 }
 
-func GetGIDWithMinimumShards(s2g map[int][]int) int {
+// 返回存储最多的 shards 对应的 gid
+func GetGIDWithMinimumShards(g2s map[int][]int) int {
 	// make iteration deterministic
 	var keys []int
-	for k := range s2g {
+	for k := range g2s {
 		keys = append(keys, k)
 	}
 	sort.Ints(keys)
 	// find GID with minimum shards
 	index, min := -1, NShards+1
 	for _, gid := range keys {
-		if gid != 0 && len(s2g[gid]) < min {
-			index, min = gid, len(s2g[gid])
+		if gid != 0 && len(g2s[gid]) < min {
+			index, min = gid, len(g2s[gid])
 		}
 	}
 	return index
 }
 
-func GetGIDWithMaximumShards(s2g map[int][]int) int {
+// 返回存储最少的 shards 对应的 gid
+func GetGIDWithMaximumShards(g2s map[int][]int) int {
 	// always choose gid 0 if there is any
-	if shards, ok := s2g[0]; ok && len(shards) > 0 {
+	if shards, ok := g2s[0]; ok && len(shards) > 0 {
 		return 0
 	}
 	// make iteration deterministic
 	var keys []int
-	for k := range s2g {
+	for k := range g2s {
 		keys = append(keys, k)
 	}
 	sort.Ints(keys)
 	// find GID with maximum shards
 	index, max := -1, -1
 	for _, gid := range keys {
-		if len(s2g[gid]) > max {
-			index, max = gid, len(s2g[gid])
+		if len(g2s[gid]) > max {
+			index, max = gid, len(g2s[gid])
 		}
 	}
 	return index
 }
 
-func deepCopy(groups map[int][]string) map[int][]string {
-	newGroups := make(map[int][]string)
+func deepCopy(groups map[int]Servers) map[int]Servers {
+	newGroups := make(map[int]Servers)
 	for gid, servers := range groups {
-		newServers := make([]string, len(servers))
+		newServers := make(Servers, len(servers))
 		copy(newServers, servers)
 		newGroups[gid] = newServers
 	}

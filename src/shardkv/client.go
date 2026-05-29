@@ -16,6 +16,7 @@ import "time"
 
 // 映射 key 到 shardID
 // hash 逻辑比较简单，取 key 首字节转整数后 % NShards
+// ! 思考：这种哈希方案和一致性哈希的区别？
 func key2shard(key string) int {
 	shardID := 0
 	if len(key) > 0 {
@@ -49,7 +50,7 @@ func nrand() int64 {
 // 
 // 客户端刷新配置，再重试
 type Clerk struct {
-	sm        *shardctrler.Clerk // 持有 shardctrler clerk，可以给 ctrler 发请求拿配置
+	ctrlerClerk        *shardctrler.Clerk // 持有 shardctrler clerk，可以给 ctrler 发请求拿配置
 	config    shardctrler.Config // shardctrler 所记录的 config
 	makeEnd   func(string) *labrpc.ClientEnd
 	leaderIds map[int]int
@@ -59,14 +60,14 @@ type Clerk struct {
 
 func MakeClerk(ctrlers []*labrpc.ClientEnd, makeEnd func(string) *labrpc.ClientEnd) *Clerk {
 	ck := &Clerk{
-		sm:        shardctrler.MakeClerk(ctrlers),
+		ctrlerClerk:        shardctrler.MakeClerk(ctrlers),
 		makeEnd:   makeEnd,
 		leaderIds: make(map[int]int),
 		clientId:  nrand(),
 		commandId: 0,
 	}
 	// 通过 shardctrler.Clerk 取一次 config 然后缓存
-	ck.config = ck.sm.Query(-1)
+	ck.config = ck.ctrlerClerk.Query(-1)
 	return ck
 }
 
@@ -114,6 +115,6 @@ func (ck *Clerk) Command(request *CommandRequest) string {
 		}
 		time.Sleep(100 * time.Millisecond)
 		// 每次发完请求，client 都更新一次配置
-		ck.config = ck.sm.Query(-1)
+		ck.config = ck.ctrlerClerk.Query(-1)
 	}
 }

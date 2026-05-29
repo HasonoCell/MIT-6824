@@ -26,16 +26,18 @@ import (
 // The number of shards.
 const NShards = 10
 
+type Servers []string
+
 // 一个 shardctrler 的配置
 // 存储所有 shard 到 gid，以及 gid 到 group 中 servers 的映射
 type Config struct {
 	Num    int              // config number
-	Shards [NShards]int     // shard -> gid
-	Groups map[int][]string // gid -> servers[]
+	Shards [NShards]int     // shardID -> gid
+	Groups map[int]Servers // gid -> servers[]
 }
 
 func DefaultConfig() Config {
-	return Config{Groups: make(map[int][]string)}
+	return Config{Groups: make(map[int]Servers)}
 }
 
 func (cf Config) String() string {

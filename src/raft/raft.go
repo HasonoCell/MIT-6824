@@ -76,7 +76,7 @@ func (rf *Raft) persist() {
 
 // restore previously persisted state.
 func (rf *Raft) readPersist(data []byte) {
-	if data == nil {
+	if len(data) == 0 {
 		return
 	}
 	r := bytes.NewBuffer(data)
@@ -87,6 +87,11 @@ func (rf *Raft) readPersist(data []byte) {
 		d.Decode(&votedFor) != nil ||
 		d.Decode(&logs) != nil {
 		DPrintf("{Node %v} restores persisted state failed", rf.me)
+		return
+	}
+	if len(logs) == 0 {
+		DPrintf("{Node %v} restores empty persisted logs, keeping initialized state", rf.me)
+		return
 	}
 	rf.currentTerm, rf.votedFor, rf.logs = currentTerm, votedFor, logs
 	// there will always be at least one entry in rf.logs

@@ -98,7 +98,7 @@ func (kv *ShardKV) GetShardsData(request *ShardOperationRequest, response *Shard
 
 	response.Shards = make(map[int]ShardData)
 	for _, shardID := range request.ShardIDs {
-		// response 返回 shards
+		// 从旧 owner 中返回目标 shards
 		response.Shards[shardID] = kv.stateMachines[shardID].deepCopy()
 	}
 
@@ -191,7 +191,7 @@ func (kv *ShardKV) applier() {
 				response = kv.applyEmptyEntry()
 			}
 
-			// only notify related channel for currentTerm's log when node is leader
+			// 执行完 command 后通知 notifyChan
 			if currentTerm, isLeader := kv.rf.GetState(); isLeader && message.CommandTerm == currentTerm {
 				ch := kv.getNotifyChan(message.CommandIndex)
 				ch <- response
@@ -255,9 +255,9 @@ func (kv *ShardKV) applyInsertShards(shardsInfo *ShardOperationResponse) *Comman
 	if shardsInfo.ConfigNum == kv.currentConfig.Num {
 		DPrintf("{Node %v}{Group %v} accepts shards insertion %v when currentConfig is %v", kv.rf.Me(), kv.gid, shardsInfo, kv.currentConfig)
 		for shardId, shardData := range shardsInfo.Shards {
-			// 先去 shardID 在本机上对应的 shard
+			// 先去拉到的 shardID 找在本机上对应的 shard
 			shard := kv.stateMachines[shardId]
-			// 如果这个 shard 确实是 pulling 状态的，那就合并数据
+			// 如果这个 shard 确实是 pulling 状态的，那就将拉到的 shardData 合并进本机的 shard
 			if shard.Status == Pulling {
 				for key, value := range shardData {
 					shard.KV[key] = value
@@ -282,13 +282,16 @@ func (kv *ShardKV) applyInsertShards(shardsInfo *ShardOperationResponse) *Comman
 }
 
 func (kv *ShardKV) applyDeleteShards(shardsInfo *ShardOperationRequest) *CommandResponse {
+	// 新旧 owner 都会走 DeleteShards 但是流程有所不同，新 owner 主要是改状态，旧 owner 则负责删
 	if shardsInfo.ConfigNum == kv.currentConfig.Num {
 		DPrintf("{Node %v}{Group %v}'s shards status are %v before accepting shards deletion %v when currentConfig is %v", kv.rf.Me(), kv.gid, kv.getShardStatus(), shardsInfo, kv.currentConfig)
 		for _, shardId := range shardsInfo.ShardIDs {
 			shard := kv.stateMachines[shardId]
 			switch shard.Status {
+			// 新 owner 是将 gcing 的 shard 改为 serving
 			case GCing:
 				shard.Status = Serving
+			// 旧 owner 则实际删的时候是删 be-pulling 的数据
 			case BePulling:
 				kv.stateMachines[shardId] = NewShard()
 			default:
@@ -317,6 +320,7 @@ func (kv *ShardKV) getShardStatus() []ShardStatus {
 // 更改 shard 的状态，旧配置即 currentConfig，新配置即 nextConfig
 // 旧配置中一个 shard 对应的 gid 不是我当前主机的 kv.gid 而新配置中是的，将 shard.status 改为 pulling
 // 新配置中一个 shard 对应的 gid 是我当前主机的 kv.gid 而新配置中不是的，将 shard.status 改为 be-pulling
+// 这里 pulling 和 be-pulling 状态的 shard 也可理解为是“占槽位”
 func (kv *ShardKV) updateShardStatus(nextConfig *shardctrler.Config) {
 	for i := 0; i < shardctrler.NShards; i++ {
 		if kv.currentConfig.Shards[i] != kv.gid && nextConfig.Shards[i] == kv.gid {
@@ -335,7 +339,7 @@ func (kv *ShardKV) updateShardStatus(nextConfig *shardctrler.Config) {
 }
 
 // 返回 gid -> shardIDs 的 map
-func (kv *ShardKV) getShardIDsByStatus(status ShardStatus) map[int][]int {
+func (kv *ShardKV) getShardIDsInLastCfgByStatus(status ShardStatus) map[int][]int {
 	gid2shardIDs := make(map[int][]int)
 	for i, shard := range kv.stateMachines {
 		if shard.Status == status {
@@ -369,7 +373,7 @@ func (kv *ShardKV) takeSnapshot(index int) {
 }
 
 func (kv *ShardKV) restoreSnapshot(snapshot []byte) {
-	if snapshot == nil {
+	if len(snapshot) == 0 {
 		kv.initStateMachines()
 		return
 	}
@@ -384,8 +388,17 @@ func (kv *ShardKV) restoreSnapshot(snapshot []byte) {
 		d.Decode(&currentConfig) != nil ||
 		d.Decode(&lastConfig) != nil {
 		DPrintf("{Node %v}{Group %v} restores snapshot failed", kv.rf.Me(), kv.gid)
+		kv.initStateMachines()
+		return
+	}
+	if stateMachines == nil {
+		stateMachines = make(map[int]*Shard)
+	}
+	if lastOperations == nil {
+		lastOperations = make(map[int64]OperationContext)
 	}
 	kv.stateMachines, kv.lastOperations, kv.currentConfig, kv.lastConfig = stateMachines, lastOperations, currentConfig, lastConfig
+	kv.initStateMachines()
 }
 
 func (kv *ShardKV) initStateMachines() {
@@ -451,7 +464,7 @@ func (kv *ShardKV) configureAction() {
 func (kv *ShardKV) migrationAction() {
 	kv.mu.RLock()
 	//  找出这些 shard 对应的旧 owner gid
-	gid2shardIDs := kv.getShardIDsByStatus(Pulling)
+	gid2shardIDs := kv.getShardIDsInLastCfgByStatus(Pulling)
 	var wg sync.WaitGroup
 	// 遍历每个旧 owner
 	for gid, shardIDs := range gid2shardIDs {
@@ -480,7 +493,7 @@ func (kv *ShardKV) migrationAction() {
 func (kv *ShardKV) gcAction() {
 	kv.mu.RLock()
 	// 扫描旧 owner 中的 gcing status shard
-	gid2shardIDs := kv.getShardIDsByStatus(GCing)
+	gid2shardIDs := kv.getShardIDsInLastCfgByStatus(GCing)
 	var wg sync.WaitGroup
 	for gid, shardIDs := range gid2shardIDs {
 		DPrintf("{Node %v}{Group %v} starts a GCTask to delete shards %v in group %v when config is %v", kv.rf.Me(), kv.gid, shardIDs, gid, kv.currentConfig)
@@ -494,6 +507,7 @@ func (kv *ShardKV) gcAction() {
 				// 向旧 owner 发 DeleteShardsData RPC
 				if srv.Call("ShardKV.DeleteShardsData", &gcTaskRequest, &gcTaskResponse) && gcTaskResponse.Err == OK {
 					DPrintf("{Node %v}{Group %v} deletes shards %v in remote group successfully when currentConfigNum is %v", kv.rf.Me(), kv.gid, shardIDs, configNum)
+					// 执行 DeleteShards 命令
 					kv.Execute(NewDeleteShardsCommand(&gcTaskRequest), &CommandResponse{})
 				}
 			}
